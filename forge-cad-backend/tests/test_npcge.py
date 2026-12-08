@@ -192,6 +192,8 @@ from app.services import cad_generation
 class FakeGenerationAdapter:
     """Simulates Fusion state for the generation executor (MOCKED)."""
 
+    mode = "FAKE_NPCGE"
+
     def __init__(self):
         self.docs: dict[str, dict] = {}
         self.receipts: list[dict] = []
@@ -241,7 +243,26 @@ class FakeGenerationAdapter:
                         "errors": ["no document to register"]}
             handle = f"hdl_{len(self.docs):04d}"
             state["handle"] = handle
+            if params.get("sessionToken"):
+                state["session"] = params.get("sessionToken")
             return self._receipt(envelope, {"handle": handle, "document": params.get("document")})
+        if op == "document_probe_identity":
+            state = self.docs.get(doc) or {}
+            attrs = [{"group": "ForgeCAD", "name": "handle", "value": state.get("handle")}]
+            if state.get("session"):
+                attrs.append({"group": "ForgeCAD", "name": "session", "value": state["session"]})
+            return self._receipt(envelope, {"document": doc, "attributes": attrs,
+                                            "isValid": True, "products": 1,
+                                            "isSaved": False})
+        if op == "document_resolve_handle":
+            handle = params.get("handle")
+            matches = [k for k, v in self.docs.items() if v.get("handle") == handle]
+            found = bool(matches)
+            return self._receipt(envelope, {"found": found, "valid": found,
+                                            "handle": handle, "matches": len(matches),
+                                            "ambiguous": len(matches) > 1,
+                                            "document": matches[0] if matches else None,
+                                            "documentIndex": None if not matches else 0})
         state = self.docs.get(doc)
         if state is None:
             return {"status": "FAILED", "command_id": envelope["command_id"],
@@ -342,6 +363,30 @@ class FakeGenerationAdapter:
             body["holes"] += 1
             return self._receipt(envelope, {"featureName": f"HoleCut{body['holes']}",
                                             "bodies": [{"name": "Body1"}], "health": "PASSED"})
+        if op == "create_circular_pattern":
+            import math
+            body = next(iter(state["bodies"].values()))
+            # the pattern replicates the parent CUT's removal for the remaining holes
+            hole = next(c for s in state["sketches"].values() for c in s["circles"])
+            parent_removed = math.pi * (hole["d"] / 2.0) ** 2 * body["bbox_mm"][2]
+            remaining = int(params.get("countExpression", 6)) - 1
+            body["volume_mm3"] -= remaining * parent_removed
+            body["holes"] += remaining
+            state["features"].append(type("F", (), {"name": "CircularPattern1",
+                                                    "health": "PASSED"})())
+            return self._receipt(envelope, {"featureName": "CircularPattern1",
+                                            "parentFeature": params.get("featureName"),
+                                            "occurrences": int(params.get("countExpression", 6)),
+                                            "bodies": [{"name": "Body1"}]})
+        if op == "create_fillet":
+            body = next(iter(state["bodies"].values()))
+            body["volume_mm3"] -= 12.0  # fillet removal approximation
+            state["features"].append(type("F", (), {"name": "Fillet1",
+                                                    "health": "PASSED"})())
+            return self._receipt(envelope, {"featureName": "Fillet1",
+                                            "body": params.get("bodyName"),
+                                            "filletedEdges": [{"index": 0}],
+                                            "bodies": [{"name": "Body1"}]})
         if op == "document_inspect_features":
             return self._receipt(envelope, {"features": [{"name": f.name, "health": "PASSED"}
                                                          for f in state["features"]]})
@@ -634,3 +679,274 @@ def test_correction_rebuilds_in_fresh_workspace(fresh_db):
     assert len(adapter.closed_workspaces) == 1
     assert session["report"]["reconciledWorkspaces"] == 1
     assert len(adapter.docs) == 1  # only the fresh rebuild workspace remains
+
+
+# ================== NPCGE V2.1 Task 4: capability manifest (§5.2)
+
+def test_manifest_covers_every_registered_operation():
+    from app.services import cad_capabilities, cad_ir
+    manifest_names = set(cad_capabilities.CAPABILITY_MANIFEST.keys())
+    registry_names = set(cad_ir.SUPPORTED_OPERATIONS.keys())
+    assert manifest_names == registry_names, (
+        f"manifest/registry drift: missing={registry_names - manifest_names}, "
+        f"extra={manifest_names - registry_names}")
+
+
+def test_manifest_entries_are_typed_and_complete():
+    from app.services import cad_capabilities
+    required_keys = {"name", "description", "arguments", "requiredArgs", "outputs",
+                     "preconditions", "verificationMethods", "failureModes",
+                     "recovery", "runtimeStatus"}
+    for name, entry in cad_capabilities.CAPABILITY_MANIFEST.items():
+        missing = required_keys - set(entry.keys())
+        assert not missing, f"{name} manifest entry missing {missing}"
+        assert entry["runtimeStatus"] in ("VERIFIED_LIVE", "PROBED", "PLANNED")
+
+
+def test_manifest_for_planner_is_valid_json_text():
+    from app.services import cad_capabilities
+    import json
+    text = cad_capabilities.manifest_for_planner()
+    parsed = json.loads(text)
+    assert len(parsed) == len(cad_capabilities.CAPABILITY_MANIFEST)
+
+
+# ================== NPCGE V2.1 Task 5: generalized planning + provenance (§5)
+
+def test_llm_direct_composition_produces_valid_novel_plan():
+    """MOCKED: no matching strategy — the LLM composes CAD-IR directly from the
+    manifest (hollow cylindrical spacer: outer rectangle + inner circle + cut)."""
+    from app.services import cad_design_planner, cad_ir
+    novel_plan = {
+        "schemaVersion": "1.0", "planId": "plan_llm_direct", "units": "mm",
+        "assumptions": ["wall thickness derived from OD/ID difference"],
+        "operations": [
+            {"id": "p_od", "type": "CREATE_PARAMETER",
+             "args": {"name": "OuterDiameter", "expression": "40 mm"}},
+            {"id": "p_id", "type": "CREATE_PARAMETER",
+             "args": {"name": "InnerDiameter", "expression": "20 mm"}},
+            {"id": "p_len", "type": "CREATE_PARAMETER",
+             "args": {"name": "SpacerLength", "expression": "30 mm"}},
+            {"id": "sk_outer", "type": "CREATE_SKETCH",
+             "args": {"plane": "XY", "name": "OuterProfile"}},
+            {"id": "circ_outer", "type": "SKETCH_CIRCLE", "dependsOn": ["sk_outer", "p_od"],
+             "args": {"sketchRef": "sk_outer", "plane": "XY",
+                      "centerXExpression": "0 mm", "centerYExpression": "0 mm",
+                      "diameterExpression": "OuterDiameter"}},
+            {"id": "sk_inner", "type": "CREATE_SKETCH", "dependsOn": ["circ_outer"],
+             "args": {"plane": "XY", "name": "InnerProfile"}},
+            {"id": "circ_inner", "type": "SKETCH_CIRCLE", "dependsOn": ["sk_inner", "p_id"],
+             "args": {"sketchRef": "sk_inner", "plane": "XY",
+                      "centerXExpression": "0 mm", "centerYExpression": "0 mm",
+                      "diameterExpression": "InnerDiameter"}},
+            {"id": "ext_outer", "type": "EXTRUDE", "dependsOn": ["circ_outer"],
+             "args": {"sketchRef": "circ_outer", "distanceExpression": "SpacerLength",
+                      "operation": "NEW_BODY"}},
+            {"id": "cut_inner", "type": "EXTRUDE", "dependsOn": ["ext_outer", "circ_inner"],
+             "args": {"sketchRef": "circ_inner", "distanceExpression": "SpacerLength",
+                      "operation": "CUT"}},
+        ],
+    }
+    intent = {"strategy": "UNSUPPORTED", "requirements": {}, "designType": "spacer",
+              "unresolvedRequirements": []}
+    plan = cad_design_planner.compose_plan(intent, request_text="hollow spacer",
+                                           llm_plan_override=novel_plan)
+    validation = cad_ir.validate_plan(plan)
+    assert validation["valid"], validation["diagnostics"]
+    assert plan["planningProvenance"] == "LLM_DIRECT_COMPOSITION"
+
+
+def test_llm_invalid_output_twice_is_unsupported_never_executed():
+    from app.services import cad_design_planner
+    intent = {"strategy": "UNSUPPORTED", "requirements": {}, "unresolvedRequirements": []}
+    plan = cad_design_planner.compose_plan(
+        intent, request_text="impossible geometry",
+        llm_plan_override={"schemaVersion": "1.0", "operations": [
+            {"id": "bad", "type": "MAGIC_MOLD"}]})
+    validation_ok = plan["operations"] == []
+    assert validation_ok
+    assert plan["planningProvenance"] == "UNSUPPORTED"
+
+
+def test_pattern_path_records_deterministic_provenance():
+    from app.services import cad_design_planner
+    intent = {"strategy": "PLATE_WITH_PATTERN",
+              "requirements": {"length_mm": 120.0, "width_mm": 80.0, "thickness_mm": 8.0},
+              "unresolvedRequirements": []}
+    plan = cad_design_planner.compose_plan(intent)
+    assert plan["planningProvenance"] == "DETERMINISTIC_PATTERN"
+
+
+def test_llm_pattern_assisted_provenance():
+    from app.services import cad_design_planner
+    intent = {"strategy": "REVOLVED_SHAFT", "intentSource": "LLM_STRUCTURED",
+              "requirements": {}, "sections": [{"diameter_mm": 30, "length_mm": 40}],
+              "unresolvedRequirements": []}
+    plan = cad_design_planner.compose_plan(intent)
+    assert plan["planningProvenance"] == "LLM_PATTERN_ASSISTED"
+
+
+def test_pipeline_records_planning_provenance(fresh_db):
+    """MOCKED: the generation session persists provenance + route for auditing."""
+    adapter = FakeGenerationAdapter()
+    from app.services import fusion, cad_generation
+    original = fusion.get_adapter
+    fusion.get_adapter = lambda: adapter
+    try:
+        session = cad_generation.generate_from_request(
+            "proj_prov", "Create a mounting plate 120 mm long, 80 mm wide, 8 mm thick")
+        report = cad_generation._load_session(session["sessionId"])["report"]
+        assert report.get("planningProvenance") == "DETERMINISTIC_PATTERN"
+        assert "planningRoute" in report
+    finally:
+        fusion.get_adapter = original
+
+
+# ================== NPCGE V2.1 Task 6: structured failure diagnostics (§15.1)
+
+def test_failed_operation_produces_structured_diagnostic(fresh_db):
+    adapter = FakeGenerationAdapter()
+    adapter.fail_countdown["extrude_profile"] = 5  # fail every attempt in every revision
+    from app.services import fusion, cad_generation
+    original = fusion.get_adapter
+    fusion.get_adapter = lambda: adapter
+    try:
+        session = cad_generation.generate_from_request(
+            "proj_diag", "Create a mounting plate 120 mm long, 80 mm wide, 8 mm thick")
+    finally:
+        fusion.get_adapter = original
+    failed = [r for r in session["operationReceipts"] if r["status"] == "FAILED"]
+    assert failed, "expected at least one failed receipt"
+    fields = {"operationId", "operationType", "inputRefs", "nativeError", "expected",
+              "observed", "workspaceState", "partialGeometry", "failedPostconditions",
+              "recoverable", "correctionOptions"}
+    for receipt in failed:
+        missing = fields - set(receipt.keys())
+        assert not missing, f"diagnostic missing {missing}"
+    assert failed[0]["operationType"] == "EXTRUDE"
+    assert failed[0]["recoverable"] is True
+    assert failed[0]["correctionOptions"], "correction options must be listed"
+    assert session["state"] == "FAILED_NO_CHANGE"
+
+
+def test_recoverable_flag_reflects_manifest_recovery():
+    from app.services import cad_capabilities, cad_generation
+    diag = cad_generation._failure_diagnostic(
+        {"id": "ext1", "type": "EXTRUDE", "args": {"sketchRef": "rect_Base",
+         "distanceExpression": "8 mm", "operation": "NEW_BODY"}},
+        RuntimeError("profile not found"), None, None)
+    assert diag["recoverable"] is True
+    assert any("profile" in opt.lower() for opt in diag["correctionOptions"])
+
+
+# ================== NPCGE V2.1 Task 10: semantic reference hardening (§8)
+
+def test_selector_schema_accepts_known_kinds():
+    from app.services import cad_ir
+    plan = {"schemaVersion": "1.0", "operations": [
+        {"id": "sk", "type": "CREATE_SKETCH", "args": {"plane": "XY"}},
+        {"id": "poly", "type": "SKETCH_POLYGON", "dependsOn": ["sk"],
+         "args": {"sketchRef": "sk", "points": [[0, 0], [10, 0], [10, 10], [0, 10]]}},
+        {"id": "rev", "type": "CREATE_REVOLVE", "dependsOn": ["poly"],
+         "args": {"sketchRef": "poly", "axisPointA": [0, 0], "axisPointB": [0, 10],
+                  "angleExpression": "360 deg",
+                  "profileSelector": {"kind": "AREA_RANGE", "areaMinMm2": 50.0,
+                                      "areaMaxMm2": 200.0}}}]}
+    validation = cad_ir.validate_plan(plan)
+    assert validation["valid"], validation["diagnostics"]
+
+
+def test_selector_schema_rejects_unknown_kind():
+    from app.services import cad_ir
+    plan = {"schemaVersion": "1.0", "operations": [
+        {"id": "sk", "type": "CREATE_SKETCH", "args": {"plane": "XY"}},
+        {"id": "poly", "type": "SKETCH_POLYGON", "dependsOn": ["sk"],
+         "args": {"sketchRef": "sk", "points": [[0, 0], [10, 0], [10, 10], [0, 10]]}},
+        {"id": "rev", "type": "CREATE_REVOLVE", "dependsOn": ["poly"],
+         "args": {"sketchRef": "poly", "axisPointA": [0, 0], "axisPointB": [0, 10],
+                  "angleExpression": "360 deg",
+                  "profileSelector": {"kind": "TELEPATHY"}}}]}
+    validation = cad_ir.validate_plan(plan)
+    assert not validation["valid"]
+    assert any(d["code"] == "INVALID_SELECTOR" for d in validation["diagnostics"])
+
+
+def test_normalize_profile_selector_accepts_legacy_string():
+    from app.services import cad_generation
+    assert cad_generation._normalize_profile_selector("MAIN_PROFILE") == {
+        "kind": "MAIN_PROFILE"}
+    assert cad_generation._normalize_profile_selector(
+        {"kind": "INDEX", "index": 2}) == {"kind": "INDEX", "index": 2}
+
+
+def test_revolve_js_resolves_selector_kinds_and_reports_outcome():
+    snippet = _snippet("revolve_profile", {"sketchName": "s", "axisPointA": [0, 0],
+                                           "axisPointB": [0, 10],
+                                           "angleExpression": "360 deg",
+                                           "profileSelectorObj": {"kind": "AREA_RANGE"}})
+    assert "AREA_RANGE" in snippet
+    assert "AMBIGUOUS_PROFILE" in snippet
+    assert "resolutionOutcome" in snippet
+
+
+def test_ambiguous_selector_lists_structured_candidates():
+    snippet = _snippet("revolve_profile", {"sketchName": "s",
+                                           "profileSelectorObj": {"kind": "AREA_RANGE"}})
+    assert "candidates" in snippet
+
+
+def test_face_and_edge_selector_ops_exist():
+    for op in ("document_select_face", "document_select_edge"):
+        snippet = _snippet(op, {"handle": "hdl_x"})
+        assert "Unsupported operation" not in snippet
+        assert "candidates" in snippet
+
+
+# ================== NPCGE V2.1 Task 11: circular pattern + fillet ops (§9)
+
+def test_new_registry_ops_supported():
+    from app.services import cad_ir, cad_capabilities
+    assert "CREATE_CIRCULAR_PATTERN" in cad_ir.SUPPORTED_OPERATIONS
+    assert "CREATE_FILLET" in cad_ir.SUPPORTED_OPERATIONS
+    assert "CREATE_CIRCULAR_PATTERN" in cad_capabilities.CAPABILITY_MANIFEST
+    assert "CREATE_FILLET" in cad_capabilities.CAPABILITY_MANIFEST
+
+
+def test_circular_pattern_plan_validates():
+    from app.services import cad_ir
+    plan = {"schemaVersion": "1.0", "operations": [
+        {"id": "cut1", "type": "EXTRUDE",
+         "args": {"sketchRef": "hole1", "distanceExpression": "12 mm", "operation": "CUT"}},
+        {"id": "pat", "type": "CREATE_CIRCULAR_PATTERN", "dependsOn": ["cut1"],
+         "args": {"featureRef": "cut1", "axis": "Z",
+                  "countExpression": "6", "angleExpression": "360 deg"}}]}
+    validation = cad_ir.validate_plan(plan)
+    assert validation["valid"], validation["diagnostics"]
+
+
+def test_fillet_plan_validates_with_edge_selector():
+    from app.services import cad_ir
+    plan = {"schemaVersion": "1.0", "operations": [
+        {"id": "fil", "type": "CREATE_FILLET",
+         "args": {"bodyName": "Body1", "edgeSelector": {"kind": "LENGTH_RANGE",
+                                                        "minLengthMm": 100.0},
+                  "radiusExpression": "3 mm"}}]}
+    validation = cad_ir.validate_plan(plan)
+    assert validation["valid"], validation["diagnostics"]
+
+
+def test_generation_dispatches_pattern_and_fillet(fresh_db):
+    adapter = FakeGenerationAdapter()
+    from app.services import fusion, cad_generation
+    original = fusion.get_adapter
+    fusion.get_adapter = lambda: adapter
+    try:
+        session = cad_generation.generate_from_request(
+            "proj_pat",
+            "Create a circular mounting flange with an outside diameter of 120 mm, "
+            "a central bore of 40 mm, a thickness of 12 mm and six equally spaced 9 mm "
+            "through-holes on a 90 mm pitch circle diameter. Make all principal dimensions editable.")
+    finally:
+        fusion.get_adapter = original
+    ops_used = {r["operation"] for r in session["operationReceipts"]}
+    assert "CREATE_CIRCULAR_PATTERN" in ops_used

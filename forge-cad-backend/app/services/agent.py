@@ -8,7 +8,8 @@ from ..config import utc_now
 from ..db import dumps, execute, fetch_all, fetch_one, loads
 from ..ids import new_id
 from ..auth import identity_for_user
-from . import approval, engineering, fusion, impact, knowledge, org, parameters, planner, registry
+from . import approval, chat_routing, engineering, fusion, impact, knowledge, org, \
+    parameters, planner, registry
 
 
 def _add_message(run_id: str, project_id: str, role: str, text: str, kind: str) -> None:
@@ -109,6 +110,28 @@ def start_run(project_id: str, message: str, identity: Identity, selected_node_i
         pass
 
     evidence = knowledge.search(project_id, text, limit=4)
+
+    # NPCGE V2.1 central-chat routing (spec §6): design/modify/add/retrieve
+    # intents go through the generation pipeline; questions, inspections and
+    # impact analysis keep the existing typed-plan flow. Ships behind the
+    # `npcge_chat_routing` flag — dormant until the conversational workflow
+    # passes its live gates (Ruling 2026-12-08: typed plan flow stays the
+    # product default until browser verification).
+    routing_enabled = fetch_one("SELECT value FROM settings WHERE key = 'npcge_chat_routing'")
+    classification = chat_routing.classify_engineering_request(text)
+    if (routing_enabled and str(routing_enabled["value"]).lower() in ("1", "true", "on")
+            and classification["intent"] in ("CREATE_MODEL", "MODIFY_PARAMETER",
+                                             "ADD_FEATURE", "REMOVE_FEATURE",
+                                             "RETRIEVE_MODEL")):
+        handled = chat_routing.handle_npcge_request(
+            run_id, project_id, text, classification, identity,
+            chat_session_id=bound_session_id)
+        if handled:
+            return get_run(run_id)
+        # not handled (no resolvable prior model) — fall through to the typed flow
+        _add_event(run_id, "NPCGE_ROUTE_FALLTHROUGH",
+                   "Generation not applicable; using the typed plan flow")
+
     document = _document(project_id)
     # Existing-model awareness: when a live Fusion session holds a body, the
     # planner inherits unchanged dimensions from it for edit requests.

@@ -21,6 +21,9 @@ SUPPORTED_OPERATIONS = {
     "CREATE_OFFSET_PLANE": {"required": ["plane", "offsetExpression"]},
     "CREATE_REVOLVE": {"required": ["sketchRef", "axisPointA", "axisPointB", "angleExpression"]},
     "EXTRUDE": {"required": ["sketchRef", "distanceExpression", "operation"]},
+    "CREATE_CIRCULAR_PATTERN": {"required": ["featureRef", "axis", "countExpression",
+                                             "angleExpression"]},
+    "CREATE_FILLET": {"required": ["bodyName", "radiusExpression"]},
 }
 
 _OPERATION_OUTPUT = {
@@ -32,15 +35,55 @@ _OPERATION_OUTPUT = {
     "CREATE_OFFSET_PLANE": "construction_plane",
     "CREATE_REVOLVE": "feature",
     "EXTRUDE": "feature",
+    "CREATE_CIRCULAR_PATTERN": "feature",
+    "CREATE_FILLET": "feature",
 }
+
+EDGE_SELECTOR_KINDS = ("INDEX", "LENGTH_RANGE", "ALL")
 
 _PARAM_NAME_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\b")
 _MM_NUMBER_RE = re.compile(r"^\s*-?\d+(\.\d+)?\s*(mm|cm|m|deg)?\s*$")
 
+SELECTOR_KINDS = ("INDEX", "MAIN_PROFILE", "AREA_RANGE", "CENTROID_IN", "LOOP_COUNT")
+_SELECTOR_NUMERIC_PARAMS = {
+    "AREA_RANGE": ("areaMinMm2", "areaMaxMm2"),
+    "CENTROID_IN": ("centroidXMm", "centroidYMm", "toleranceMm"),
+    "INDEX": ("index",),
+    "LOOP_COUNT": ("loops",),
+}
+
+
+def _validate_profile_selector(selector: Any, op_id: str,
+                              diagnostics: list[dict[str, Any]]) -> None:
+    """§8: deterministic selector schema — unknown kinds or missing numeric
+    parameters are diagnosed, never guessed."""
+    if selector is None or isinstance(selector, str):
+        return
+    if not isinstance(selector, dict):
+        diagnostics.append({"code": "INVALID_SELECTOR",
+                            "message": f"profileSelector must be a kind string or object",
+                            "operationId": op_id})
+        return
+    kind = selector.get("kind")
+    if kind not in SELECTOR_KINDS:
+        diagnostics.append({"code": "INVALID_SELECTOR",
+                            "message": f"selector kind {kind!r} not in {SELECTOR_KINDS}",
+                            "operationId": op_id})
+        return
+    for param in _SELECTOR_NUMERIC_PARAMS.get(kind, ()):
+        if param not in selector:
+            diagnostics.append({"code": "INVALID_SELECTOR",
+                                "message": f"{kind} selector missing numeric parameter {param!r}",
+                                "operationId": op_id})
+
 
 def _defined_parameter_names(plan: dict[str, Any]) -> set[str]:
-    return {op["args"]["name"] for op in plan.get("operations", [])
-            if op.get("type") == "CREATE_PARAMETER" and op.get("args", {}).get("name")}
+    defined = {op["args"]["name"] for op in plan.get("operations", [])
+               if op.get("type") == "CREATE_PARAMETER" and op.get("args", {}).get("name")}
+    # incremental plans execute against an existing workspace whose parameters
+    # were defined by earlier plan revisions (V2.1 §17.1)
+    defined |= set(plan.get("predefinedParameters") or [])
+    return defined
 
 
 def _expression_param_refs(expression: str, defined: set[str],
@@ -97,6 +140,41 @@ def validate_plan(plan: dict[str, Any]) -> dict[str, Any]:
                                     "message": f"{op_type} {op_id} missing argument {req!r}",
                                     "operationId": op_id})
         # reference semantics
+        _validate_profile_selector(args.get("profileSelector"), op_id, diagnostics)
+        if op_type == "CREATE_FILLET":
+            selector = args.get("edgeSelector")
+            if selector is not None:
+                if isinstance(selector, dict):
+                    if selector.get("kind") not in EDGE_SELECTOR_KINDS:
+                        diagnostics.append({"code": "INVALID_SELECTOR",
+                                            "message": f"edge selector kind {selector.get('kind')!r} "
+                                                       f"not in {EDGE_SELECTOR_KINDS}",
+                                            "operationId": op_id})
+                    elif selector.get("kind") == "INDEX" and "index" not in selector:
+                        diagnostics.append({"code": "INVALID_SELECTOR",
+                                            "message": "INDEX edge selector missing 'index'",
+                                            "operationId": op_id})
+                    elif selector.get("kind") == "LENGTH_RANGE" and "minLengthMm" not in selector:
+                        diagnostics.append({"code": "INVALID_SELECTOR",
+                                            "message": "LENGTH_RANGE edge selector missing 'minLengthMm'",
+                                            "operationId": op_id})
+                else:
+                    diagnostics.append({"code": "INVALID_SELECTOR",
+                                        "message": "edgeSelector must be an object",
+                                        "operationId": op_id})
+        if op_type == "CREATE_CIRCULAR_PATTERN" and args.get("featureRef"):
+            ref = args["featureRef"]
+            target = by_id.get(ref)
+            if target is None:
+                diagnostics.append({"code": "MISSING_REFERENCE",
+                                    "message": f"CREATE_CIRCULAR_PATTERN {op_id} references unknown feature {ref!r}",
+                                    "operationId": op_id})
+            elif target.get("type") not in ("EXTRUDE", "CREATE_REVOLVE", "CREATE_FILLET"):
+                diagnostics.append({"code": "MISSING_REFERENCE",
+                                    "message": f"CREATE_CIRCULAR_PATTERN {op_id} reference {ref!r} is not a feature producer",
+                                    "operationId": op_id})
+            else:
+                op_deps.append(ref)
         if op_type in ("SKETCH_RECTANGLE", "SKETCH_CIRCLE") and args.get("sketchRef"):
             op_deps.append(args["sketchRef"])
         if op_type == "EXTRUDE":

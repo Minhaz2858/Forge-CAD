@@ -197,9 +197,11 @@ def compose_extruded_bracket(intent: dict[str, Any]) -> dict[str, Any]:
 
 
 def compose_circular_flange(intent: dict[str, Any]) -> dict[str, Any]:
-    """CIRCULAR_FLANGE pattern: circle sketch + bore cut + explicit parametric
-    hole circles on the bolt circle (angular positions computed from the PCD —
-    a native circular-pattern op is a documented capability gap, Stage C+)."""
+    """CIRCULAR_FLANGE pattern: outer circle + bore cut + ONE parametric bolt-hole
+    cut on the pitch circle, replicated by a native feature-level circular
+    pattern (V2.1 §12: pattern instances stay associative to the parent feature,
+    so mutating PitchCircleDiameter moves every hole centre)."""
+    import math
     requirements = intent.get("requirements") or {}
     operations: list[dict[str, Any]] = []
     assumptions: list[str] = []
@@ -248,32 +250,34 @@ def compose_circular_flange(intent: dict[str, Any]) -> dict[str, Any]:
     operations.append({"id": "sketch_BoltHoles", "type": "CREATE_SKETCH",
                        "dependsOn": ["extrude_Bore"],
                        "args": {"plane": "XY", "name": "BoltHoleProfile"}})
-    for index in range(count):
-        angle = index * 360.0 / count
-        add_param(f"BoltHole{index + 1}X",
-                  f"(PitchCircleDiameter / 2) * cos({angle:g} deg)")
-        add_param(f"BoltHole{index + 1}Y",
-                  f"(PitchCircleDiameter / 2) * sin({angle:g} deg)")
-        operations.append({"id": f"circle_BoltHole{index + 1}", "type": "SKETCH_CIRCLE",
-                           "dependsOn": ["sketch_BoltHoles", f"param_BoltHole{index + 1}X",
-                                         f"param_BoltHole{index + 1}Y"],
-                           "args": {"sketchRef": "sketch_BoltHoles", "plane": "XY",
-                                    "centerXExpression": f"BoltHole{index + 1}X",
-                                    "centerYExpression": f"BoltHole{index + 1}Y",
-                                    "diameterExpression": "BoltHoleDiameter",
-                                    "parameterName": "BoltHoleDiameter"}})
-        operations.append({"id": f"extrude_BoltHole{index + 1}", "type": "EXTRUDE",
-                           "dependsOn": [f"circle_BoltHole{index + 1}"],
-                           "args": {"sketchRef": f"circle_BoltHole{index + 1}",
-                                    "distanceExpression": "FlangeThickness",
-                                    "operation": "CUT"}})
+    # parent hole at 0 deg on the pitch circle — the pattern replicates it
+    operations.append({"id": "circle_BoltHole1", "type": "SKETCH_CIRCLE",
+                       "dependsOn": ["sketch_BoltHoles", "param_PitchCircleDiameter"],
+                       "args": {"sketchRef": "sketch_BoltHoles", "plane": "XY",
+                                "centerXExpression": "PitchCircleDiameter / 2",
+                                "centerYExpression": "0 mm",
+                                "diameterExpression": "BoltHoleDiameter",
+                                "parameterName": "BoltHoleDiameter"}})
+    operations.append({"id": "extrude_BoltHole1", "type": "EXTRUDE",
+                       "dependsOn": ["circle_BoltHole1"],
+                       "args": {"sketchRef": "circle_BoltHole1",
+                                "distanceExpression": "FlangeThickness",
+                                "operation": "CUT"}})
+    operations.append({"id": "pattern_BoltHoles", "type": "CREATE_CIRCULAR_PATTERN",
+                       "dependsOn": ["extrude_BoltHole1"],
+                       "args": {"featureRef": "extrude_BoltHole1", "axis": "Z",
+                                "countExpression": str(count),
+                                "angleExpression": "360 deg"}})
     assumptions.append(
-        "Bolt-hole angular positions are explicit parametric expressions "
-        "(cos/sin of the bolt spacing); a native circular-pattern operation is a "
-        "documented capability gap and would replace the explicit circles later.")
+        "Bolt holes are a native associative circular pattern of one parametric "
+        "parent hole: changing PitchCircleDiameter moves every hole centre "
+        f"({count} occurrences over 360 deg).")
+    expected_volume = (math.pi / 4.0
+                       * (outer ** 2 - bore ** 2 - count * hole_d ** 2) * thick)
     return {
         "schemaVersion": "1.0", "planId": "plan_npcge_flange", "units": "mm",
         "assumptions": assumptions,
+        "expectedVolume_mm3": round(expected_volume, 3),
         "unresolvedRequirements": intent.get("unresolvedRequirements") or [],
         "operations": operations,
     }

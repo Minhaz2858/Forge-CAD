@@ -19,7 +19,8 @@ _MM_PATTERNS = {
     "thickness_mm": [r"(\d+(?:\.\d+)?)\s*mm\s*thick", r"thick(?:ness)?[:\s]+(\d+(?:\.\d+)?)\s*mm"],
     "holeDiameter_mm": [r"(\d+(?:\.\d+)?)\s*mm(?=[\w\s-]{0,20}hole)",
                         r"hole[s]?\s+(?:of\s+)?(\d+(?:\.\d+)?)\s*mm"],
-    "holePitchX_mm": [r"(\d+(?:\.\d+)?)\s*mm\s*spacing\s+in\s+x", r"(\d+(?:\.\d+)?)\s*(?:by|\*)\s*(\d+(?:\.\d+)?)\s*mm\s*(?:mounting\s*)?pattern"],
+    "holePitchX_mm": [r"(\d+(?:\.\d+)?)\s*mm\s*spacing\s+in\s+x",
+                      r"(\d+(?:\.\d+)?)\s*(?:by|\*|x)\s*(\d+(?:\.\d+)?)\s*mm\s*(?:mounting\s*)?pattern"],
     "holePitchY_mm": [r"(\d+(?:\.\d+)?)\s*mm\s*spacing\s+in\s+y"],
 }
 _HOLE_COUNT = re.compile(r"(\d+|four|two|three|six|eight)\s+\d+(?:\.\d+)?\s*mm\s*.*?hol", re.I)
@@ -107,6 +108,77 @@ def _detect_strategy(text: str, requirements: dict[str, Any]) -> str:
 def _extract_shaft_sections(text: str) -> list[dict[str, float]]:
     return [{"diameter_mm": float(d), "length_mm": float(l)}
             for d, l in _SECTIONS_RE.findall(text)]
+
+
+def _llm_chat(prompt: str, *, temperature: float = 0.1, attempts: int = 2) -> str | None:
+    """One LLM chat-completion call with the configured provider; None when no
+    LLM is configured or the call fails. Shared by intent extraction and
+    direct CAD-IR composition."""
+    from . import llmsettings
+    import httpx
+    config = llmsettings.effective_config()
+    if config is None:
+        return None
+    for _ in range(attempts):
+        try:
+            with httpx.Client(timeout=30) as client:
+                response = client.post(
+                    f"{config['base_url']}/chat/completions",
+                    headers={"Authorization": f"Bearer {config['api_key']}"},
+                    json={"model": config["model"],
+                          "messages": [{"role": "user", "content": prompt}],
+                          "temperature": temperature})
+            response.raise_for_status()
+            return response.json()["choices"][0]["message"]["content"].strip()
+        except Exception:  # noqa: BLE001 - LLM unavailable → deterministic fallback
+            return None
+    return None
+
+
+def compose_cad_ir_llm(request_text: str) -> dict[str, Any] | None:
+    """Direct generalized CAD-IR composition (spec §5.1 Path B).
+
+    The LLM plans ONLY from the capability manifest; the produced plan must pass
+    deterministic CAD-IR validation. One bounded correction round feeds the
+    validation diagnostics back. Returns None when no LLM is configured or the
+    plan never validates — the caller records UNSUPPORTED provenance."""
+    from . import cad_capabilities, cad_ir
+    prompt = (
+        "You are Forge CAD's generalized CAD design planner. Compose a modeling plan "
+        "for the engineer's request using ONLY the operations in the capability "
+        "manifest below. Reply with ONLY a JSON object: {\"schemaVersion\": \"1.0\", "
+        "\"planId\": string, \"units\": \"mm\", \"assumptions\": [string...], "
+        "\"operations\": [{\"id\": string, \"type\": one of the manifest operation "
+        "names, \"args\": {...}, \"dependsOn\": [operation ids...]}...]}. "
+        "Rules: define every parameter with CREATE_PARAMETER before use; every "
+        "expression must reference only defined parameters or numeric values with "
+        "units; every sketch entity belongs to a CREATE_SKETCH or profile operation; "
+        "EXTRUDE/CUT references must form a valid dependency chain. Never invent "
+        "dimensions that the request did not state — disclose them in assumptions.\n\n"
+        "CAPABILITY MANIFEST:\n" + cad_capabilities.manifest_for_planner()
+        + "\n\nENGINEER REQUEST: " + request_text)
+    for attempt in range(2):
+        content = _llm_chat(prompt)
+        if not content:
+            return None
+        try:
+            start, end = content.find("{"), content.rfind("}") + 1
+            parsed = json.loads(content[start:end])
+        except Exception:  # noqa: BLE001 - unparseable → bounded correction
+            prompt += ("\nYour previous reply was not parseable JSON. Reply again with "
+                       "ONLY the JSON plan object.")
+            continue
+        if not isinstance(parsed.get("operations"), list):
+            prompt += ("\nYour previous reply had no operations list. Reply again with "
+                       "ONLY the JSON plan object.")
+            continue
+        validation = cad_ir.validate_plan(parsed)
+        if validation["valid"]:
+            return parsed
+        prompt += ("\nYour previous plan failed deterministic validation: "
+                   + json.dumps(validation["diagnostics"])
+                   + "\nReply again with ONLY the corrected JSON plan object.")
+    return None
 
 
 def extract_intent_llm(request_text: str) -> dict[str, Any] | None:

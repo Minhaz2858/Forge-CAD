@@ -146,7 +146,7 @@ class FakeIsolationAdapter:
                  simulated_bodies_override=None, simulated_scoped_override=None,
                  assembly_bodies_source=None, simulated_assembly_override=None,
                  interference_baseline=None, interference_simulated=None,
-                 clearance_values=None):
+                 clearance_values=None, handle_matches=1):
         self.live = live
         self.envelopes: list[dict] = []
         self.document = document
@@ -179,6 +179,7 @@ class FakeIsolationAdapter:
         self.interference_baseline = interference_baseline
         self.interference_simulated = interference_simulated
         self.clearance_values = list(clearance_values) if clearance_values else []
+        self.handle_matches = handle_matches
 
     def status(self):
         return {"mode": self.mode, "state": "CONNECTED" if self.live else "OFFLINE",
@@ -226,6 +227,14 @@ class FakeIsolationAdapter:
                 "dataFolders": self.data_folders,
                 "warnings": [],
             })
+        if op == "document_resolve_handle":
+            n = int(self.handle_matches)
+            found = n >= 1
+            return self._receipt(envelope, {"found": found, "valid": found,
+                                            "handle": params.get("handle"),
+                                            "document": self.document if found else None,
+                                            "documentIndex": 0 if found else None,
+                                            "matches": n, "ambiguous": n > 1})
         if op == "document_export_archive":
             self.archives_written.append(params["archive_path"])
             import os
@@ -797,3 +806,78 @@ def test_unresolved_handle_blocks_writes():
         iso._execute_op(adapter, "document_set_parameter",
                         {"handle": "hdl_gone", "document": "A", "name": "x",
                          "value": {"value": 1.0, "unit": "mm", "dimension": "length"}})
+
+
+# ------------------------------------- NPCGE V2.1 Task 2: session-bound identity
+
+def _fake_probe(handler=None, handle="hdl_ok", session_attr=None, matches=1):
+    adapter = FakeIsolationAdapter(handle_matches=matches)
+
+    def probe(envelope):
+        params = envelope["parameters"]
+        attrs = [{"group": "ForgeCAD", "name": "handle", "value": handle}]
+        if session_attr is not None:
+            attrs.append({"group": "ForgeCAD", "name": "session", "value": session_attr})
+        return adapter._receipt(envelope, {"document": adapter.document,
+                                           "attributes": attrs, "isValid": True,
+                                           "products": 1, "isSaved": False})
+
+    original = adapter.execute
+
+    def patched(envelope):
+        op = envelope.get("operation")
+        params = envelope.get("parameters") or {}
+        if op == "document_probe_identity":
+            return probe(envelope)
+        if op == "document_register_handle":
+            new_handle = "hdl_rebound_0001" if params.get("force_new") else handle
+            return adapter._receipt(envelope, {"handle": new_handle,
+                                               "document": adapter.document})
+        return original(envelope)
+
+    adapter.execute = patched
+    return adapter
+
+
+def test_register_workspace_identity_binds_session(fresh_db):
+    """MOCKED: a fresh workspace gets a session-bound identity record."""
+    from app.services import fusion_document_isolation as fdi
+    adapter = _fake_probe(handle="hdl_fresh")
+    result = fdi.register_workspace_identity(
+        adapter, handle="hdl_fresh", document="NPCGE_ws1", project_id="proj_1",
+        session_id="cadgen_1")
+    assert result["ownershipVerified"] is True
+    assert result["sessionToken"] == "proj_1:cadgen_1"
+
+
+def test_inherited_session_attribute_blocks_rebind(fresh_db):
+    """MOCKED: a document stamped by ANOTHER session is not ours to write."""
+    from app.services import fusion_document_isolation as fdi
+    adapter = _fake_probe(handle="hdl_copy", session_attr="proj_9:cadgen_9")
+    with pytest.raises(RuntimeError, match="IDENTITY_OWNERSHIP_UNPROVEN"):
+        fdi.register_workspace_identity(
+            adapter, handle="hdl_copy", document="NPCGE_copy", project_id="proj_1",
+            session_id="cadgen_1")
+
+
+def test_allow_rebind_issues_new_handle_not_silent_acceptance(fresh_db):
+    """MOCKED: proven rebind replaces identity; it never accepts the foreign stamp."""
+    from app.services import fusion_document_isolation as fdi
+    adapter = _fake_probe(handle="hdl_copy", session_attr="proj_9:cadgen_9")
+    result = fdi.register_workspace_identity(
+        adapter, handle="hdl_copy", document="NPCGE_copy", project_id="proj_1",
+        session_id="cadgen_1", allow_rebind=True)
+    assert result["rebindOf"] == "hdl_copy"
+    assert result["handle"] != "hdl_copy"
+
+
+def test_probe_identity_snippet_reports_attributes():
+    snippet = _snippet("document_probe_identity", {"handle": "hdl_x"})
+    assert "attributes" in snippet
+    assert "ForgeCAD" in snippet
+
+
+def test_register_handle_stamps_session_attribute():
+    snippet = _snippet("document_register_handle",
+                       {"document": "NPCGE_ws1", "sessionToken": "proj_1:cadgen_1"})
+    assert "sessionToken" in snippet

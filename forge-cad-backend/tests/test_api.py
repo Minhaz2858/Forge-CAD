@@ -171,3 +171,29 @@ def test_cad_generate_endpoint_full_workflow(fresh_db):
         assert edit.status_code == 200
         assert edit.json()["parameterVerification"]["verified"] is True
         assert edit.json()["dimensionChecks"]["thickness_mm"]["measured"] == 10
+
+
+# ----------------- NPCGE V2.1 Task 9: cross-conversation retrieval endpoint
+
+def test_cad_generations_endpoint_lists_project_sessions(fresh_db):
+    from tests.test_npcge import FakeGenerationAdapter
+    from app.services import fusion, cad_generation
+    adapter = FakeGenerationAdapter()
+    original = fusion.get_adapter
+    fusion.get_adapter = lambda: adapter
+    try:
+        session = cad_generation.generate_from_request(
+            "proj_001",
+            "Create a mounting plate 120 mm long, 80 mm wide and 8 mm thick "
+            "with four 9 mm holes on a 90 x 50 mm pattern")
+        cad_generation.verify_generation(session["sessionId"])
+    finally:
+        fusion.get_adapter = original
+    client = _client()
+    response = client.get("/api/v1/projects/proj_001/cad-generations")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["count"] >= 1
+    assert body["sessions"][0]["requestText"].startswith("Create a mounting plate")
+    assert "planningProvenance" in body["sessions"][0]
+    assert "documentOpen" in body["sessions"][0]

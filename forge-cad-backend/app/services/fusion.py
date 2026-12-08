@@ -1939,18 +1939,70 @@ if _sk is None:
     raise RuntimeError("REFERENCE_NOT_FOUND: sketch '{}' does not exist; available: {}".format(_sketch_name, _available))
 _profile_index = int(_params.get("profileIndex") or 0)
 _selector = str(_params.get("profileSelector") or "INDEX")
-if _selector == "MAIN_PROFILE":
-    # semantic selector: the largest-area closed profile (the solid cross-section,
-    # not the sliver between the axis line and the profile boundary)
-    _best_area = -1.0
+# §8 selector resolution — kinds: INDEX / MAIN_PROFILE / AREA_RANGE (mm²) /
+# CENTROID_IN (mm + tolerance) / LOOP_COUNT. Outcomes: EXACT_RESOLUTION,
+# VERIFIED_STRUCTURAL, AMBIGUOUS (>1 candidates → structured refusal),
+# NOT_FOUND. Never first-match on ambiguity.
+_selector_obj = _params.get("profileSelectorObj") or {"kind": str(_params.get("profileSelector") or "INDEX")}
+if not isinstance(_selector_obj, dict):
+    _selector_obj = {"kind": str(_selector_obj)}
+_kind = str(_selector_obj.get("kind") or "INDEX")
+_resolution_outcome = "EXACT_RESOLUTION"
+_selector_candidates = []
+if _kind in ("MAIN_PROFILE", "AREA_RANGE", "CENTROID_IN", "LOOP_COUNT"):
+    _profile_infos = []
     for _pi in range(_sk.profiles.count):
         try:
-            _area = _sk.profiles.item(_pi).areaProperties().area
+            _ap = _sk.profiles.item(_pi).areaProperties()
+            _area_cm2 = float(_ap.area)
+            _cx_cm, _cy_cm = float(_ap.centroid.x), float(_ap.centroid.y)
         except Exception:
-            _area = -1.0
-        if _area > _best_area:
-            _best_area = _area
-            _profile_index = _pi
+            continue
+        _loops = _sk.profiles.item(_pi).profileLoops.count
+        _profile_infos.append({"index": _pi, "areaMm2": _area_cm2 * 100.0,
+                               "centroidXMm": _cx_cm * 10.0, "centroidYMm": _cy_cm * 10.0,
+                               "loops": _loops})
+    if _kind == "MAIN_PROFILE":
+        if not _profile_infos:
+            raise RuntimeError("REFERENCE_NOT_FOUND: no closed profiles in sketch '{}'".format(_sketch_name))
+        _best = max(_profile_infos, key=lambda p: p["areaMm2"])
+        _profile_index = _best["index"]
+        _resolution_outcome = "VERIFIED_STRUCTURAL"
+    elif _kind == "AREA_RANGE":
+        _lo, _hi = float(_selector_obj.get("areaMinMm2")), float(_selector_obj.get("areaMaxMm2"))
+        _hits = [p for p in _profile_infos if _lo <= p["areaMm2"] <= _hi]
+        _selector_candidates = _hits
+        if len(_hits) > 1:
+            raise RuntimeError("AMBIGUOUS_PROFILE: {} profiles match AREA_RANGE [{}, {}] mm2; candidates: {}".format(
+                len(_hits), _lo, _hi, [(p["index"], round(p["areaMm2"], 2)) for p in _hits]))
+        if not _hits:
+            raise RuntimeError("PROFILE_NOT_FOUND: no profile within AREA_RANGE [{}, {}] mm2; available: {}".format(
+                _lo, _hi, [(p["index"], round(p["areaMm2"], 2)) for p in _profile_infos]))
+        _profile_index = _hits[0]["index"]
+    elif _kind == "CENTROID_IN":
+        _tol = float(_selector_obj.get("toleranceMm") or 0.5)
+        _tx, _ty = float(_selector_obj.get("centroidXMm")), float(_selector_obj.get("centroidYMm"))
+        _hits = [p for p in _profile_infos
+                 if abs(p["centroidXMm"] - _tx) <= _tol and abs(p["centroidYMm"] - _ty) <= _tol]
+        _selector_candidates = _hits
+        if len(_hits) > 1:
+            raise RuntimeError("AMBIGUOUS_PROFILE: {} profiles near centroid ({}, {}) +/-{} mm; candidates: {}".format(
+                len(_hits), _tx, _ty, _tol, [(p["index"], p["centroidXMm"], p["centroidYMm"]) for p in _hits]))
+        if not _hits:
+            raise RuntimeError("PROFILE_NOT_FOUND: no profile near centroid ({}, {}) +/-{} mm; available: {}".format(
+                _tx, _ty, _tol, [(p["index"], p["centroidXMm"], p["centroidYMm"]) for p in _profile_infos]))
+        _profile_index = _hits[0]["index"]
+    elif _kind == "LOOP_COUNT":
+        _n = int(_selector_obj.get("loops"))
+        _hits = [p for p in _profile_infos if p["loops"] == _n]
+        _selector_candidates = _hits
+        if len(_hits) > 1:
+            raise RuntimeError("AMBIGUOUS_PROFILE: {} profiles with {} loops; candidates: {}".format(
+                len(_hits), _n, [p["index"] for p in _hits]))
+        if not _hits:
+            raise RuntimeError("PROFILE_NOT_FOUND: no profile with {} loops; available: {}".format(
+                _n, [(p["index"], p["loops"]) for p in _profile_infos]))
+        _profile_index = _hits[0]["index"]
 _profile = _sk.profiles.item(min(_profile_index, _sk.profiles.count - 1))
 _axis_points = _params.get("axisPointA") and _params.get("axisPointB")
 _um = _d.unitsManager
@@ -2012,9 +2064,227 @@ try:
 except Exception:
     _err_count = 0
 _out = {"featureName": _feature.name, "angleExpression": _angle,
-        "profileSelector": _selector, "profileIndex": _profile_index,
+        "profileSelector": _kind, "profileIndex": _profile_index,
+        "resolutionOutcome": _resolution_outcome,
+        "selectorCandidates": _selector_candidates,
         "sketchUsed": _sk.name, "bodies": _bodies,
         "health": "FAILED" if _err_count else "PASSED", "document": _doc.name}
+"""
+
+        if operation == "create_circular_pattern":
+            return common + """
+# §9/§12: feature-level associative circular pattern. The parent feature's
+# occurrences recompute from it — moving the parent moves every instance.
+_feature_name = str(_params.get("featureName") or "")
+_count_expr = str(_params.get("countExpression") or "6")
+_angle_expr = str(_params.get("angleExpression") or "360 deg")
+_d = _ffusion.Design.cast(_doc.products.item(0))
+_root = _d.rootComponent
+_feature = None
+for _fi in range(_root.features.count):
+    _f = _root.features.item(_fi)
+    if _f.name == _feature_name:
+        _feature = _f
+        break
+if _feature is None:
+    raise RuntimeError("REFERENCE_NOT_FOUND: feature '{}' not found in timeline".format(_feature_name))
+try:
+    _count = int(float(_count_expr))
+except Exception:
+    _count = 6
+if _count < 2:
+    raise RuntimeError("INVALID_ARGUMENT: circular pattern count must be >= 2, got {}".format(_count))
+_axis_input = _root.constructionAxes.createInput()
+try:
+    _origin = adsk.core.Point3D.create(0, 0, 0)
+    _tip = adsk.core.Point3D.create(0, 0, 1.0)
+    _axis_input.setByTwoPoints(_origin, _tip)
+    _axis = _root.constructionAxes.add(_axis_input)
+except Exception as _aexc:
+    raise RuntimeError("AXIS_CREATION_FAILED: {}".format(_aexc))
+_coll = adsk.core.ObjectCollection.create()
+_coll.add(_feature)
+_patterns = _root.features.circularPatternFeatures
+_pin = _patterns.createInput(_coll, _axis)
+_pin.setDistanceExtent(False, adsk.core.ValueInput.createByString(_angle_expr))
+_pin.quantity = adsk.core.ValueInput.createByReal(float(_count))
+_pin.isSymmetric = False
+try:
+    _pin.quantityOne = adsk.core.ValueInput.createByReal(float(_count))
+except Exception:
+    pass
+try:
+    _pf = _patterns.add(_pin)
+except Exception as _pexc:
+    raise RuntimeError("CircularPattern failed: {} (count expr: {})".format(_pexc, _count_expr))
+_out = {"featureName": _pf.name, "parentFeature": _feature_name,
+        "occurrences": _count, "axis": "Z", "document": _doc.name,
+        "bodies": [{"name": _b.name} for _b in (_pf.bodies or [])]}
+"""
+
+        if operation == "create_fillet":
+            return common + """
+# §9: constant-radius fillet with an edge selector (INDEX / LENGTH_RANGE / ALL).
+_body_name = str(_params.get("bodyName") or "Body1")
+_selector = _params.get("edgeSelector") or {"kind": "ALL"}
+if not isinstance(_selector, dict):
+    _selector = {"kind": str(_selector)}
+_radius_expr = str(_params.get("radiusExpression") or "3 mm")
+_d = _ffusion.Design.cast(_doc.products.item(0))
+_root = _d.rootComponent
+_body = None
+for _bi in range(_root.bRepBodies.count):
+    _b = _root.bRepBodies.item(_bi)
+    if _b.name == _body_name:
+        _body = _b
+        break
+if _body is None:
+    raise RuntimeError("REFERENCE_NOT_FOUND: body '{}' not found".format(_body_name))
+_edges = adsk.core.ObjectCollection.create()
+_edge_list = []
+_sel_kind = str(_selector.get("kind") or "ALL")
+for _ei in range(_body.edges.count):
+    _e = _body.edges.item(_ei)
+    _len_mm = 0.0
+    try:
+        _len_mm = _e.length * 10.0
+    except Exception:
+        pass
+    _take = (_sel_kind == "ALL"
+             or (_sel_kind == "INDEX" and _ei == int(_selector.get("index")))
+             or (_sel_kind == "LENGTH_RANGE" and _len_mm >= float(_selector.get("minLengthMm") or 0)))
+    if _take:
+        _edges.add(_e)
+        _edge_list.append({"index": _ei, "lengthMm": round(_len_mm, 3)})
+if _edges.count == 0:
+    raise RuntimeError("EDGE_SELECTOR_EMPTY: no edges matched {} (body has {} edges)".format(
+        _selector, _body.edges.count))
+_fillets = _root.features.filletFeatures
+_fin = _fillets.createInput()
+_fin.addConstantRadiusEdgeSet(_edges, adsk.core.ValueInput.createByString(_radius_expr), True)
+try:
+    _ff = _fillets.add(_fin)
+except Exception as _fexc:
+    raise RuntimeError("Fillet failed: {} (selector: {}, radius: {})".format(_fexc, _selector, _radius_expr))
+_out = {"featureName": _ff.name, "body": _body_name, "radiusExpression": _radius_expr,
+        "edgeSelector": _sel_kind, "filletedEdges": _edge_list,
+        "document": _doc.name,
+        "bodies": [{"name": _b.name} for _b in (_ff.bodies or [])]}
+"""
+
+        if operation == "document_probe_identity":
+            return common + """
+# NPCGE V2.1 (spec §4.1): identity evidence for a document — every ForgeCAD
+# attribute, product state and save state. Read-only.
+_target_name = _params.get("document")
+_target_index = _params.get("documentIndex")
+_handle = _params.get("handle")
+_doc = None
+if _handle:
+    for _i in range(app.documents.count):
+        _d = app.documents.item(_i)
+        _attr = None
+        try:
+            _attr = _d.attributes.itemByName("ForgeCAD", "handle")
+        except Exception:
+            _attr = None
+        if _attr is not None and _attr.value == _handle:
+            _doc = _d
+            break
+elif _target_name:
+    _candidates = [_d for _d in (app.documents.item(_i) for _i in range(app.documents.count))
+                   if _d.name == _target_name]
+    if len(_candidates) == 1:
+        _doc = _candidates[0]
+    elif _target_index is not None:
+        _doc = app.documents.item(int(_target_index))
+if _doc is None:
+    raise RuntimeError("document_probe_identity: no unique document target")
+_attrs = []
+for _i in range(_doc.attributes.count):
+    _a = _doc.attributes.item(_i)
+    try:
+        _attrs.append({"group": _a.groupName, "name": _a.name, "value": _a.value})
+    except Exception:
+        pass
+_is_valid = True
+try:
+    _is_valid = bool(_doc.isValid)
+except Exception:
+    _is_valid = False
+_out = {"document": _doc.name, "attributes": _attrs, "isValid": _is_valid,
+        "products": _doc.products.count, "isSaved": bool(_doc.isSaved)}
+"""
+
+        if operation == "document_select_face":
+            return common + """
+# §8.2 face selectors: structured candidates — surface type, normal, area,
+# centroid, parent body. Ambiguity is the CALLER's decision; this op never picks.
+_target_body = _params.get("bodyName")
+_normal = _params.get("normalDirection")
+_d = _ffusion.Design.cast(_doc.products.item(0))
+_root = _d.rootComponent
+_faces = []
+_bodies = [_root.bRepBodies.item(_i) for _i in range(_root.bRepBodies.count)]
+for _b in _bodies:
+    if _target_body and _b.name != _target_body:
+        continue
+    for _fi in range(_b.faces.count):
+        _f = _b.faces.item(_fi)
+        try:
+            _geom = _f.geometry
+            _stype = _geom.surfaceType
+            _normal = _f.normal  # varies for parametric surfaces
+            _nx, _ny, _nz = (_normal.x, _normal.y, _normal.z) if _normal else (None, None, None)
+            _area_cm2 = _f.areaProperties().area
+            _faces.append({"body": _b.name, "index": _fi,
+                           "surfaceType": str(_stype),
+                           "normal_cm": [_nx, _ny, _nz],
+                           "areaMm2": _area_cm2 * 100.0,
+                           "nativeId": getattr(_f, "entityToken", None)})
+        except Exception:
+            continue
+_out = {"candidates": _faces, "count": len(_faces),
+        "resolutionOutcome": "GEOMETRIC_MATCH" if _faces else "NOT_FOUND",
+        "document": _doc.name}
+"""
+
+        if operation == "document_select_edge":
+            return common + """
+# §8.3 edge selectors: structured candidates — curve type, length, radius,
+# parent body. The caller refines; this op enumerates.
+_target_body = _params.get("bodyName")
+_min_len = _params.get("minLengthMm")
+_d = _ffusion.Design.cast(_doc.products.item(0))
+_root = _d.rootComponent
+_edges = []
+_bodies = [_root.bRepBodies.item(_i) for _i in range(_root.bRepBodies.count)]
+for _b in _bodies:
+    if _target_body and _b.name != _target_body:
+        continue
+    for _ei in range(_b.edges.count):
+        _e = _b.edges.item(_ei)
+        try:
+            _geom = _e.geometry
+            _etype = _geom.curveType
+            _len_cm = _e.length
+            _radius_cm = None
+            try:
+                _radius_cm = _geom.circle.radius if _etype == adsk.core.Curve3DTypes.CircleCurve3DType else None
+            except Exception:
+                _radius_cm = None
+            _edges.append({"body": _b.name, "index": _ei,
+                           "curveType": str(_etype),
+                           "lengthMm": _len_cm * 10.0,
+                           "radiusMm": (_radius_cm * 10.0) if _radius_cm else None,
+                           "nativeId": getattr(_e, "entityToken", None)})
+        except Exception:
+            continue
+if _min_len is not None:
+    _edges = [e for e in _edges if e["lengthMm"] >= float(_min_len)]
+_out = {"candidates": _edges, "count": len(_edges),
+        "resolutionOutcome": "GEOMETRIC_MATCH" if _edges else "NOT_FOUND",
+        "document": _doc.name}
 """
 
         if operation == "document_register_handle":
@@ -2057,13 +2327,25 @@ elif _target_name:
 if _doc is None:
     raise RuntimeError("No document to register a handle for")
 import uuid as _uuid
+_force_new = bool(_params.get("force_new"))
+_session_token = _params.get("sessionToken")
 _handle = "hdl_{}".format(_uuid.uuid4().hex[:12])
 try:
     _existing = _doc.attributes.itemByName("ForgeCAD", "handle")
-    if _existing is not None:
+    if _existing is not None and not _force_new:
         _handle = _existing.value  # re-registering returns the stable handle
     else:
+        if _existing is not None and _force_new:
+            _existing.deleteMe()
         _doc.attributes.add("ForgeCAD", "handle", _handle)
+    if _session_token:
+        try:
+            _stale = _doc.attributes.itemByName("ForgeCAD", "session")
+            if _stale is not None:
+                _stale.deleteMe()
+        except Exception:
+            pass
+        _doc.attributes.add("ForgeCAD", "session", str(_session_token))
 except Exception as _aexc:
     raise RuntimeError("Handle registration failed: {}".format(_aexc))
 _index = None
@@ -2080,7 +2362,10 @@ _out = {"handle": _handle, "document": _doc.name,
 _handle = str(_params.get("handle") or "")
 if not _handle:
     raise RuntimeError("handle is required")
-_found = None
+# NPCGE V2.1 (spec §4.2): scan ALL open documents — a handle is not assumed
+# globally unique. Copies/imports may inherit the attribute; resolution is
+# refused when more than one document carries it.
+_matches = []
 for _i in range(app.documents.count):
     _d = app.documents.item(_i)
     _attr = None
@@ -2089,21 +2374,27 @@ for _i in range(app.documents.count):
     except Exception:
         _attr = None
     if _attr is not None and _attr.value == _handle:
-        _found = (_d, _i)
-        break
-if _found is None:
-    _out = {"found": False, "handle": _handle,
-            "reason": "no open document carries this handle (closed, replaced, or session restart)"}
+        _matches.append((_d, _i))
+if len(_matches) > 1:
+    _out = {"found": False, "ambiguous": True, "handle": _handle,
+            "matches": len(_matches),
+            "reason": "AMBIGUOUS_DOCUMENT_HANDLE: {} open documents carry handle {}".format(len(_matches), _handle)}
 else:
-    _doc, _index = _found
-    _valid = True
-    try:
-        _valid = bool(_doc.isValid) and _doc.products.count > 0
-    except Exception:
-        _valid = False
-    _out = {"found": True, "valid": _valid, "handle": _handle,
-            "document": _doc.name, "documentIndex": _index,
-            "designType": "parametric" if _doc.products.count else None}
+    _found = _matches[0] if _matches else None
+    if _found is None:
+        _out = {"found": False, "ambiguous": False, "handle": _handle, "matches": 0,
+                "reason": "no open document carries this handle (closed, replaced, or session restart)"}
+    else:
+        _doc, _index = _found
+        _valid = True
+        try:
+            _valid = bool(_doc.isValid) and _doc.products.count > 0
+        except Exception:
+            _valid = False
+        _out = {"found": True, "valid": _valid, "handle": _handle, "matches": 1,
+                "ambiguous": False,
+                "document": _doc.name, "documentIndex": _index,
+                "designType": "parametric" if _doc.products.count else None}
 """
 
         if operation == "document_create_design":
@@ -2590,7 +2881,7 @@ if _doc is None:
     raise RuntimeError("No active Fusion document")
 _doc.activate()
 _out = {"activated": app.activeDocument.name if app.activeDocument else _target_name}
-if app.activeDocument is not None and app.activeDocument.name != _target_name:
+if _target_name is not None and app.activeDocument is not None and app.activeDocument.name != _target_name:
     raise RuntimeError("Activation failed: active document is '{}' not '{}'".format(app.activeDocument.name, _target_name))
 """
 

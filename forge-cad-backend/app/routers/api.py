@@ -988,6 +988,16 @@ def cad_parametric_edit(project_id: str, session_id: str, payload: dict[str, Any
     return cad_generation.apply_parametric_edit(session_id, parameter, float(value))
 
 
+@router.get("/projects/{project_id}/cad-generations")
+def list_cad_generations(project_id: str, q: str | None = None,
+                         identity: Identity = Depends(current_identity)) -> dict[str, Any]:
+    """Cross-conversation engineering memory over generated models (spec §19)."""
+    authorize(identity, project_id)
+    from ..services import cad_generation
+    sessions = cad_generation.list_generation_sessions(project_id, query=q)
+    return {"sessions": sessions, "count": len(sessions)}
+
+
 @router.post("/projects/{project_id}/graph/relationship")
 def confirm_relationship(project_id: str, payload: dict[str, Any], identity: Identity = Depends(current_identity)) -> dict[str, Any]:
     """Engineer confirms or rejects a HEURISTIC relationship (spec §7)."""

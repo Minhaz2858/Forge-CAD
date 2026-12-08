@@ -199,6 +199,22 @@ CREATE TABLE IF NOT EXISTS cad_generation_entities (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_cad_gen_entities_session ON cad_generation_entities(session_id);
+CREATE TABLE IF NOT EXISTS workspace_identities (
+  id TEXT PRIMARY KEY, handle TEXT NOT NULL, document TEXT NOT NULL,
+  project_id TEXT NOT NULL, generation_session_id TEXT,
+  fusion_session_token TEXT NOT NULL, connector_mode TEXT,
+  ownership_verified INTEGER NOT NULL DEFAULT 0, rebind_of TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ws_identity_handle ON workspace_identities(handle);
+CREATE INDEX IF NOT EXISTS idx_ws_identity_project ON workspace_identities(project_id);
+CREATE TABLE IF NOT EXISTS cad_generation_revisions (
+  id TEXT PRIMARY KEY, session_id TEXT NOT NULL, project_id TEXT NOT NULL,
+  revision_index INTEGER NOT NULL, request_text TEXT,
+  change_kind TEXT NOT NULL, changes_json TEXT, plan_delta_json TEXT,
+  verification_json TEXT, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cad_revisions_session ON cad_generation_revisions(session_id);
 CREATE TABLE IF NOT EXISTS graph_sync_runs (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, revision_id TEXT,
   mode TEXT NOT NULL, nodes_synced INTEGER NOT NULL DEFAULT 0,

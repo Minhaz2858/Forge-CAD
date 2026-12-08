@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import cad_ir
+from . import cad_ir, cad_strategy
 
 _PLATE_PARAM_MAP = [
     ("PlateLength", "length_mm", "120 mm"),
@@ -18,21 +18,59 @@ _PLATE_PARAM_MAP = [
 ]
 
 
-def compose_plan(intent: dict[str, Any]) -> dict[str, Any]:
+def compose_plan(intent: dict[str, Any], *, request_text: str | None = None,
+                 llm_plan_override: dict[str, Any] | None = None) -> dict[str, Any]:
     """Compose a validated-ready CAD-IR plan from parsed requirements.
 
-    V2: strategy dispatch — each strategy pattern composes standard CAD-IR
-    primitives; there are no per-component generators bypassing CAD-IR."""
+    V2.1 (spec §5): two planning paths.
+    Path A — reusable pattern (strategy library) composes standard primitives;
+    provenance records whether the pattern was selected by the LLM or the
+    deterministic parser.
+    Path B — direct generalized composition: no pattern matches, the LLM composes
+    a CAD-IR plan from the capability manifest; provenance LLM_DIRECT_COMPOSITION.
+    When no LLM plan can be produced the plan is UNSUPPORTED (zero operations —
+    nothing is executed; the request is reported, never silently downgraded)."""
     strategy = intent.get("strategy")
-    if strategy == "REVOLVED_SHAFT":
-        from . import cad_strategy
-        return cad_strategy.compose_revolved_shaft(intent)
-    if strategy == "EXTRUDED_BRACKET":
-        from . import cad_strategy
-        return cad_strategy.compose_extruded_bracket(intent)
-    if strategy == "CIRCULAR_FLANGE":
-        from . import cad_strategy
-        return cad_strategy.compose_circular_flange(intent)
+    pattern_dispatch = {"REVOLVED_SHAFT": cad_strategy.compose_revolved_shaft,
+                        "EXTRUDED_BRACKET": cad_strategy.compose_extruded_bracket,
+                        "CIRCULAR_FLANGE": cad_strategy.compose_circular_flange}
+    llm_selected = intent.get("intentSource") == "LLM_STRUCTURED"
+    if strategy in pattern_dispatch:
+        plan = pattern_dispatch[strategy](intent)
+        plan["planningProvenance"] = ("LLM_PATTERN_ASSISTED" if llm_selected
+                                      else "DETERMINISTIC_PATTERN")
+        return plan
+    if strategy == "PLATE_WITH_PATTERN":
+        plan = _compose_plate_plan(intent)
+        plan["planningProvenance"] = ("LLM_PATTERN_ASSISTED" if llm_selected
+                                      else "DETERMINISTIC_PATTERN")
+        return plan
+    # Path B — direct generalized composition (no predefined component family)
+    direct_plan = llm_plan_override
+    if direct_plan is None and request_text:
+        from . import cad_intent
+        direct_plan = cad_intent.compose_cad_ir_llm(request_text)
+    if direct_plan and direct_plan.get("operations"):
+        direct_plan.setdefault("schemaVersion", cad_ir.CAD_IR_VERSION)
+        direct_plan.setdefault("planId", "plan_llm_direct")
+        direct_plan.setdefault("units", "mm")
+        direct_plan.setdefault("assumptions", [])
+        if cad_ir.validate_plan(direct_plan)["valid"]:
+            direct_plan["planningProvenance"] = "LLM_DIRECT_COMPOSITION"
+            return direct_plan
+    return {
+        "schemaVersion": cad_ir.CAD_IR_VERSION,
+        "planId": "plan_unsupported",
+        "units": "mm",
+        "assumptions": [],
+        "operations": [],
+        "planningProvenance": "UNSUPPORTED",
+        "unsupportedReason": ("no reusable pattern matched and no valid direct CAD-IR "
+                              "composition was produced from the capability manifest"),
+    }
+
+
+def _compose_plate_plan(intent: dict[str, Any]) -> dict[str, Any]:
     requirements = intent.get("requirements") or {}
     operations: list[dict[str, Any]] = []
     assumptions: list[str] = []

@@ -1,0 +1,8 @@
+1. duplicate names: Fusion created two documents with the SAME name 'NPCGE_IDDEMO_A_45'; name-only targeting is ambiguous by construction.
+   handle targeting stays unique: h1 matches=1, ambiguous=False
+   handle-scoped write OK on h1 doc: param after=5.0 mm
+2. duplicate names ('NPCGE_IDDEMO_A_45' ×2): name-only activate REFUSED: document_activate failed: ["Fusion reported: RuntimeError: Document name 'NPCGE_IDDEMO_A_45' is ambiguous (5 o
+2b. handle-scoped activate + write: h2 param after=7.0 mm (lands on the h2 document regardless of active tab or duplicate names)
+3. rename: h2 now resolves to 'Untitled' (found=True) — handle survives rename
+4. close registered doc → write blocked as expected: HANDLE_UNRESOLVED: no open document carries handle 'hdl_078c50b248fc' (no open document ca
+5. F3D copy inherits handle → write blocked: AMBIGUOUS_DOCUMENT_HANDLE: 2 open documents carry handle 'hdl_72d06bfd9b54' — all writes blocked unt

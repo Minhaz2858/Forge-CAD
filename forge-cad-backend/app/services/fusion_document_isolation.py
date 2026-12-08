@@ -46,8 +46,38 @@ def _adapter():
     return fusion.get_adapter()
 
 
+_IDENTITY_OPS = ("document_resolve_handle", "document_register_handle")
+
+
+def _verify_handle_identity(adapter: Any, operation: str,
+                            parameters: dict[str, Any]) -> None:
+    """NPCGE V2.1 spec §4.2: every operation targeting a registered handle first
+    proves the handle resolves to EXACTLY ONE open document. Duplicate carriers
+    block execution (AMBIGUOUS_DOCUMENT_HANDLE); zero carriers block execution
+    (HANDLE_UNRESOLVED). No first-match selection, no fallback targeting."""
+    handle = parameters.get("handle")
+    if not handle or operation in _IDENTITY_OPS:
+        return
+    receipt = adapter.execute({
+        "command_id": new_id("cmd"), "operation": "document_resolve_handle",
+        "expected_revision": "rev_000",
+        "parameters": {"handle": handle},
+    })
+    result = (receipt.get("result") or {}) if receipt.get("status") == "COMPLETED" else {}
+    if result.get("ambiguous"):
+        raise RuntimeError(
+            f"AMBIGUOUS_DOCUMENT_HANDLE: {result.get('matches')} open documents carry "
+            f"handle {handle!r} — all writes blocked until resolved (spec §4.2)")
+    if not result.get("found"):
+        raise RuntimeError(
+            f"HANDLE_UNRESOLVED: no open document carries handle {handle!r} "
+            f"({result.get('reason') or 'document closed or session restarted'})")
+
+
 def _execute_op(adapter: Any, operation: str, parameters: dict[str, Any]) -> dict[str, Any]:
-    """Run one bridge operation; raise on failure with the receipt errors."""
+    """Run one bridge operation; raise on failure with the receipt errors.
+    Handle-targeting operations pass the §4.2 identity gate first."""
+    _verify_handle_identity(adapter, operation, parameters)
     receipt = adapter.execute({
         "command_id": new_id("cmd"),
         "operation": operation,
@@ -58,6 +88,54 @@ def _execute_op(adapter: Any, operation: str, parameters: dict[str, Any]) -> dic
         raise RuntimeError(
             f"{operation} failed: {receipt.get('errors') or ['unknown error']}")
     return receipt.get("result") or {}
+
+
+def register_workspace_identity(adapter: Any, *, handle: str, document: str,
+                                project_id: str, session_id: str,
+                                document_index: int | None = None,
+                                connector_mode: str | None = None,
+                                allow_rebind: bool = False) -> dict[str, Any]:
+    """NPCGE V2.1 spec §4.1: bind a Fusion workspace to its owning session.
+
+    The document attribute is supporting evidence, never the sole identity
+    authority. A session-stamped document from ANOTHER session is refused
+    (IDENTITY_OWNERSHIP_UNPROVEN); a proven Forge-owned disposable workspace may
+    be re-bound (new handle), which never mutates any other document."""
+    token = f"{project_id}:{session_id}"
+    resolve = _execute_op(adapter, "document_resolve_handle", {"handle": handle})
+    if not resolve.get("found") or resolve.get("ambiguous"):
+        raise RuntimeError(
+            f"AMBIGUOUS_DOCUMENT_HANDLE or unresolved handle {handle!r} — "
+            "identity registration refused")
+    probe = _execute_op(adapter, "document_probe_identity",
+                        {"handle": handle, "document": document,
+                         "documentIndex": document_index})
+    attributes = {a.get("name"): a.get("value")
+                  for a in (probe.get("attributes") or [])}
+    session_attr = attributes.get("session")
+    rebind_of = None
+    if session_attr is not None and session_attr != token:
+        if not allow_rebind:
+            raise RuntimeError(
+                f"IDENTITY_OWNERSHIP_UNPROVEN: document {document!r} is stamped for "
+                f"session {session_attr!r}, not {token!r} — writes blocked (spec §4.1)")
+        rebind_of = handle
+        registered = _execute_op(adapter, "document_register_handle",
+                                 {"document": document, "documentIndex": document_index,
+                                  "sessionToken": token, "force_new": True})
+        handle = registered["handle"]
+    else:
+        _execute_op(adapter, "document_register_handle",
+                    {"document": document, "documentIndex": document_index,
+                     "sessionToken": token})
+    now = utc_now()
+    db.execute("INSERT INTO workspace_identities (id, handle, document, project_id,"
+            " generation_session_id, fusion_session_token, connector_mode,"
+            " ownership_verified, rebind_of, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+            (new_id("wsid"), handle, document, project_id, session_id, token,
+             connector_mode, rebind_of, now))
+    return {"handle": handle, "document": document, "sessionToken": token,
+            "ownershipVerified": True, "rebindOf": rebind_of}
 
 
 def safe_archive_path(stem: str, extension: str = "f3d") -> str:
