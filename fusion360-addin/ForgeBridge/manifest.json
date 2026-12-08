@@ -1,0 +1,7 @@
+{
+  "id": "ForgeBridge",
+  "version": "1.0.0",
+  "name": "Forge CAD Bridge",
+  "description": "Connects a live Autodesk Fusion 360 session to the Forge CAD backend. Executes typed CAD commands and returns real receipts.",
+  "author": "Forge CAD"
+}

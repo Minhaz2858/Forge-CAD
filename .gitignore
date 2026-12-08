@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Build output
+dist/
+dist-ssr/
+
+# Runtime data (DBs, uploads, backups)
+*.db
+*.db-shm
+*.db-wal
+forge-cad-backend/data/uploads/
+forge-cad-backend/data/backups/
+
+# Logs & OS files
+nohup.out
+*.log
+.DS_Store
+
+# Agent workspace data
+.workbuddy/

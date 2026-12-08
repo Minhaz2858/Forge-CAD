@@ -1,0 +1,90 @@
+{
+  "project": "Forge CAD",
+  "version": "2.0",
+  "sources": [
+    {
+      "id": "ibm-loop-engineering",
+      "topic": "agent loop harness",
+      "authority": "conceptual research",
+      "url": "https://www.ibm.com/think/topics/loop-engineering",
+      "use": "goal/action/observation/adjustment; hooks; context; worktrees; skills; subagents; spine; maker-checker"
+    },
+    {
+      "id": "autodesk-fusion-api-manual",
+      "topic": "Fusion API",
+      "authority": "official API documentation",
+      "url": "https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/UserManualIndex_UM.htm",
+      "use": "API implementation source of truth"
+    },
+    {
+      "id": "autodesk-python-addin-template",
+      "topic": "Fusion add-in lifecycle",
+      "authority": "official API documentation",
+      "url": "https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/PythonTemplate_UM.htm",
+      "use": "add-in startup/shutdown, command/event architecture"
+    },
+    {
+      "id": "autodesk-custom-events",
+      "topic": "Fusion threading",
+      "authority": "official API reference",
+      "url": "https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/core_Application_fireCustomEvent.htm",
+      "use": "worker-thread to Fusion main-thread event handoff"
+    },
+    {
+      "id": "autodesk-design-intent",
+      "topic": "Fusion design types",
+      "authority": "official API documentation",
+      "url": "https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/DesignIntent_UM.htm",
+      "use": "Hybrid/Part/Assembly capability differences"
+    },
+    {
+      "id": "autodesk-units",
+      "topic": "Fusion units",
+      "authority": "official API documentation",
+      "url": "https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/Units_UM.htm",
+      "use": "internal units and UnitsManager"
+    },
+    {
+      "id": "autodesk-entity-token",
+      "topic": "Fusion entity resolution",
+      "authority": "official API reference",
+      "url": "https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/fusion_Design_findEntityByToken.htm",
+      "use": "token re-resolution and topology-change ambiguity"
+    },
+    {
+      "id": "langgraph-persistence",
+      "topic": "agent persistence",
+      "authority": "framework documentation",
+      "url": "https://langchain-ai.github.io/langgraph/cloud/concepts/threads/",
+      "use": "checkpointing, thread state and memory separation"
+    },
+    {
+      "id": "langgraph-interrupts",
+      "topic": "human-in-the-loop",
+      "authority": "framework documentation",
+      "url": "https://langchain-ai.github.io/langgraph/concepts/human_in_the_loop/",
+      "use": "durable pause/resume"
+    },
+    {
+      "id": "mcp-spec",
+      "topic": "tool protocol",
+      "authority": "protocol specification",
+      "url": "https://modelcontextprotocol.io/specification",
+      "use": "optional tool interoperability adapter"
+    },
+    {
+      "id": "owasp-agent-security",
+      "topic": "agent security",
+      "authority": "security guidance",
+      "url": "https://cheatsheetseries.owasp.org/cheatsheets/AI_Agent_Security_Cheat_Sheet.html",
+      "use": "least privilege, prompt injection, approval, audit and adversarial tests"
+    },
+    {
+      "id": "ragas-metrics",
+      "topic": "RAG and agent evaluation",
+      "authority": "evaluation framework documentation",
+      "url": "https://docs.ragas.io/en/latest/concepts/metrics/available_metrics/",
+      "use": "context precision/recall, faithfulness, tool-call and goal accuracy"
+    }
+  ]
+}
